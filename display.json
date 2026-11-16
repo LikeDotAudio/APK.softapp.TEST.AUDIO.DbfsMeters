@@ -1,0 +1,10 @@
+{
+  "name": "Digital Audio Peak Meters (dBFS)",
+  "icon": "\ud83d\udcf6",
+  "group": "Test & Measurement",
+  "subGroup": "Audio Scopes",
+  "description": "Fast-attack peak-hold digital audio bar meters calibrated from -60 dBFS to 0 dBFS with clipping warnings.",
+  "app": "APK:Softapps/TEST/TEST.AUDIO.DbfsMeters/index.html",
+  "topic": "APK.audio/Test/DbfsMeters",
+  "autostart": false
+}

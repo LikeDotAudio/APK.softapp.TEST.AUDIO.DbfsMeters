@@ -1,0 +1,11 @@
+{
+  "name": "test-audio-dbfsmeters",
+  "version": "1.0.0",
+  "description": "Digital Audio Peak Meters (dBFS) softapp for APK.audio",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "author": "Anthony Kuzub",
+  "license": "MIT"
+}
