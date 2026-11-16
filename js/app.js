@@ -1,173 +1,250 @@
-// Softapp entry point for TEST.AUDIO.DbfsMeters
-// Standalone real-time canvas renderer conforming to APK Softapps SDK.
+// TEST.AUDIO.DbfsMeters — Standalone Digital Audio Peak-Hold Meters (dBFS)
+// Replicates SPOG drawMetersReal from scopes-audio.ts with full standalone Web Audio API.
 
-const canvas = document.getElementById('viewCanvas');
+const canvas = document.getElementById('meterCanvas');
 const ctx = canvas.getContext('2d');
-const btnPlay = document.getElementById('btnPlay');
-const statusEl = document.getElementById('status');
-const fpsEl = document.getElementById('fps');
+const valL = document.getElementById('valL');
+const valR = document.getElementById('valR');
+const btnTone = document.getElementById('btnTone');
+const btnPink = document.getElementById('btnPink');
+const btnMic = document.getElementById('btnMic');
+const fileIn = document.getElementById('fileIn');
+const levelSlider = document.getElementById('levelSlider');
+const levelVal = document.getElementById('levelVal');
+const btnReset = document.getElementById('btnReset');
 
-let running = true;
-let frameCount = 0;
-let lastTime = performance.now();
+// ── Palette Constants (from SPOG domain/palette.ts) ──
+const PAL = {
+  blue09: '#0c1322',   // Meter well background
+  green44: '#19c54b',  // Bottom normal zone (< -18 dBFS)
+  yellow56: '#e6e23a', // Intermediate headroom zone (-18 to -3 dBFS)
+  red62: '#ff3b3b',    // Top overload zone (-3 to 0 dBFS)
+  white: '#ffffff',    // Floating peak indicator line
+  sky84: '#bcd3ee',    // Readout label typography
+};
+
+// ── Exact Rendering Engine from scopes-audio.ts ──
+const peak = { l: 0, r: 0 };
+
+function drawMetersReal(cv, dbL, dbR, peakState) {
+  const W = cv.width, H = cv.height;
+  if (W < 8 || H < 8) return;
+  ctx.clearRect(0, 0, W, H);
+
+  const norm = (db) => Math.max(0, Math.min(1, (db + 60) / 60));
+  peakState.l = Math.max(norm(dbL), peakState.l - 0.008);
+  peakState.r = Math.max(norm(dbR), peakState.r - 0.008);
+
+  const bars = [
+    [norm(dbL), peakState.l, dbL, 'L'],
+    [norm(dbR), peakState.r, dbR, 'R'],
+  ];
+
+  bars.forEach((m, i) => {
+    const bw = W / 2 - 14, x = i * (W / 2) + 8;
+
+    // Dark well
+    ctx.fillStyle = PAL.blue09;
+    ctx.fillRect(x, 8, bw, H - 30);
+
+    // Gradient bar
+    const g = ctx.createLinearGradient(0, H - 22, 0, 8);
+    g.addColorStop(0, PAL.green44);
+    g.addColorStop(0.7, PAL.yellow56);
+    g.addColorStop(1, PAL.red62);
+
+    ctx.fillStyle = g;
+    ctx.fillRect(x, 8 + (H - 30) * (1 - m[0]), bw, (H - 30) * m[0]);
+
+    // White floating peak indicator
+    ctx.fillStyle = PAL.white;
+    ctx.fillRect(x, 8 + (H - 30) * (1 - m[1]), bw, 2);
+
+    // Channel label and dBFS numeric display
+    ctx.fillStyle = PAL.sky84;
+    ctx.font = 'bold 11px -apple-system, BlinkMacSystemFont, "Courier New", monospace';
+    const textVal = isFinite(m[2]) ? m[2].toFixed(0) : '-140';
+    ctx.fillText(`${m[3]} ${textVal}`, x + 4, H - 8);
+  });
+}
+
+// ── Web Audio API Engine & Signal Generator ──
+let audioCtx = null;
+let masterGain = null;
+let analyserL = null;
+let analyserR = null;
+let currentSource = null;
+let targetDb = -25;
+
+function initAudio() {
+  if (audioCtx) return;
+  const AudioContext = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AudioContext();
+
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = Math.pow(10, targetDb / 20);
+
+  const splitter = audioCtx.createChannelSplitter(2);
+  analyserL = audioCtx.createAnalyser();
+  analyserR = audioCtx.createAnalyser();
+  analyserL.fftSize = 1024;
+  analyserR.fftSize = 1024;
+
+  masterGain.connect(splitter);
+  splitter.connect(analyserL, 0);
+  splitter.connect(analyserR, 1);
+}
+
+function setTone() {
+  initAudio();
+  if (currentSource) { try { currentSource.stop(); } catch(e){} currentSource.disconnect(); }
+
+  const osc = audioCtx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.value = 1000;
+  osc.connect(masterGain);
+  osc.start();
+  currentSource = osc;
+
+  updateToolbar('tone');
+}
+
+function setPinkNoise() {
+  initAudio();
+  if (currentSource) { try { currentSource.stop(); } catch(e){} currentSource.disconnect(); }
+
+  // Generate 4 seconds of stereo pink noise buffer
+  const bufferSize = audioCtx.sampleRate * 4;
+  const noiseBuffer = audioCtx.createBuffer(2, bufferSize, audioCtx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = noiseBuffer.getChannelData(ch);
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    for (let i = 0; i < bufferSize; i++) {
+      const white = Math.random() * 2 - 1;
+      b0 = 0.99886 * b0 + white * 0.0555179;
+      b1 = 0.99332 * b1 + white * 0.0750759;
+      b2 = 0.96900 * b2 + white * 0.1538520;
+      b3 = 0.86650 * b3 + white * 0.3104856;
+      b4 = 0.55000 * b4 + white * 0.5329522;
+      b5 = -0.7616 * b5 - white * 0.0168980;
+      data[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.11;
+      b6 = white * 0.115926;
+    }
+  }
+
+  const noise = audioCtx.createBufferSource();
+  noise.buffer = noiseBuffer;
+  noise.loop = true;
+  noise.connect(masterGain);
+  noise.start();
+  currentSource = noise;
+
+  updateToolbar('pink');
+}
+
+async function setMic() {
+  initAudio();
+  if (currentSource) { try { currentSource.stop(); } catch(e){} currentSource.disconnect(); }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    const micSource = audioCtx.createMediaStreamSource(stream);
+    micSource.connect(masterGain);
+    currentSource = {
+      stop: () => stream.getTracks().forEach(t => t.stop()),
+      disconnect: () => micSource.disconnect()
+    };
+    updateToolbar('mic');
+  } catch (err) {
+    alert("Microphone access unavailable: " + err.message);
+  }
+}
+
+fileIn.addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  initAudio();
+  if (currentSource) { try { currentSource.stop(); } catch(e){} currentSource.disconnect(); }
+
+  const url = URL.createObjectURL(file);
+  const audio = new Audio(url);
+  audio.loop = true;
+  await audio.play();
+  const fileSource = audioCtx.createMediaElementSource(audio);
+  fileSource.connect(masterGain);
+  currentSource = {
+    stop: () => { audio.pause(); URL.revokeObjectURL(url); },
+    disconnect: () => fileSource.disconnect()
+  };
+  updateToolbar('file');
+});
+
+function updateToolbar(active) {
+  btnTone.classList.toggle('on', active === 'tone');
+  btnPink.classList.toggle('on', active === 'pink');
+  btnMic.classList.toggle('on', active === 'mic');
+}
+
+btnTone.addEventListener('click', setTone);
+btnPink.addEventListener('click', setPinkNoise);
+btnMic.addEventListener('click', setMic);
+
+levelSlider.addEventListener('input', () => {
+  targetDb = parseFloat(levelSlider.value);
+  levelVal.textContent = `${targetDb} dBFS`;
+  if (masterGain) {
+    masterGain.gain.value = Math.pow(10, targetDb / 20);
+  }
+});
+
+btnReset.addEventListener('click', () => {
+  peak.l = 0;
+  peak.r = 0;
+});
+
+// ── Peak Metering & Render Loop ──
+const bufL = new Float32Array(512);
+const bufR = new Float32Array(512);
+
+function calcPeak(buf) {
+  let max = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const abs = Math.abs(buf[i]);
+    if (abs > max) max = abs;
+  }
+  return max > 0 ? 20 * Math.log10(max) : -140;
+}
 
 function resize() {
   const rect = canvas.parentElement.getBoundingClientRect();
-  canvas.width = Math.max(200, rect.width * window.devicePixelRatio);
-  canvas.height = Math.max(150, rect.height * window.devicePixelRatio);
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(100, rect.width * dpr);
+  canvas.height = Math.max(120, rect.height * dpr);
 }
-
 window.addEventListener('resize', resize);
 resize();
 
-function render(time) {
-  if (!running) return;
-  frameCount++;
-  if (time - lastTime >= 1000) {
-    fpsEl.textContent = frameCount;
-    frameCount = 0;
-    lastTime = time;
+function loop() {
+  let dbL = targetDb;
+  let dbR = targetDb;
+
+  if (analyserL && analyserR) {
+    analyserL.getFloatTimeDomainData(bufL);
+    analyserR.getFloatTimeDomainData(bufR);
+    dbL = Math.max(-140, calcPeak(bufL));
+    dbR = Math.max(-140, calcPeak(bufR));
   }
 
-  const W = canvas.width;
-  const H = canvas.height;
+  drawMetersReal(canvas, dbL, dbR, peak);
 
-  // Background clear
-  ctx.fillStyle = '#03060f';
-  ctx.fillRect(0, 0, W, H);
+  valL.textContent = isFinite(dbL) ? dbL.toFixed(1) : '-140';
+  valR.textContent = isFinite(dbR) ? dbR.toFixed(1) : '-140';
 
-  // Graticule grid
-  ctx.strokeStyle = '#1d2942';
-  ctx.lineWidth = 1;
-  const gridRows = 5;
-  for (let r = 1; r < gridRows; r++) {
-    const y = (H / gridRows) * r;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(W, y);
-    ctx.stroke();
-  }
-
-  // Signal Simulation / Visualization
-  ctx.save();
-  const t = time * 0.002;
-  const kind = "dbfs_meters";
-
-  if (kind.includes('parade') || kind.includes('stacked')) {
-    // 3 component channels (R, G, B)
-    const cw = W / 3;
-    const colors = ['rgba(255,80,80,0.85)', 'rgba(80,255,120,0.85)', 'rgba(100,160,255,0.85)'];
-    colors.forEach((col, idx) => {
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      for (let x = 0; x < cw; x += 3) {
-        const normX = x / cw;
-        const wave = Math.sin(normX * 8 + t + idx * 2) * 0.3 + 0.5;
-        const py = H - wave * (H * 0.7) - H * 0.15;
-        if (x === 0) ctx.moveTo(idx * cw + x, py);
-        else ctx.lineTo(idx * cw + x, py);
-      }
-      ctx.stroke();
-    });
-  } else if (kind.includes('vectorscope') || kind.includes('goniometer') || kind.includes('hsl') || kind.includes('cie') || kind.includes('diamond')) {
-    // Polar / Lissajous / Gamut display
-    const cx = W / 2;
-    const cy = H / 2;
-    const radius = Math.min(cx, cy) * 0.75;
-
-    // Outer graticule ring
-    ctx.strokeStyle = '#2c3e5e';
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // Crosshairs
-    ctx.beginPath();
-    ctx.moveTo(cx - radius, cy);
-    ctx.lineTo(cx + radius, cy);
-    ctx.moveTo(cx, cy - radius);
-    ctx.lineTo(cx, cy + radius);
-    ctx.stroke();
-
-    // Trace
-    ctx.strokeStyle = kind.includes('gonio') ? '#7fe7a2' : '#6FC8F0';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    for (let i = 0; i < 200; i++) {
-      const phi = (i / 200) * Math.PI * 2;
-      const r = radius * (0.6 + 0.3 * Math.sin(phi * 3 + t));
-      const px = cx + Math.cos(phi + t * 0.5) * r;
-      const py = cy + Math.sin(phi * 2 + t) * r;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.stroke();
-  } else if (kind.includes('vu_analog')) {
-    // Dual Analog Needle VU
-    const wHalf = W / 2;
-    for (let ch = 0; ch < 2; ch++) {
-      const ox = ch * wHalf;
-      const cx = ox + wHalf / 2;
-      const cy = H * 0.9;
-      const arm = H * 0.7;
-      const angle = -Math.PI / 4 + (Math.sin(t * 3 + ch) * 0.5 + 0.5) * (Math.PI / 2);
-
-      // Dial arc
-      ctx.strokeStyle = '#445d82';
-      ctx.beginPath();
-      ctx.arc(cx, cy, arm, -Math.PI * 0.75, -Math.PI * 0.25);
-      ctx.stroke();
-
-      // Needle
-      ctx.strokeStyle = '#ff3b3b';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + Math.sin(angle) * arm, cy - Math.cos(angle) * arm);
-      ctx.stroke();
-    }
-  } else if (kind.includes('dbfs_meters')) {
-    // Bar meters
-    const barW = Math.min(40, W * 0.15);
-    const gap = 16;
-    const startX = (W - (barW * 2 + gap)) / 2;
-    for (let ch = 0; ch < 2; ch++) {
-      const x = startX + ch * (barW + gap);
-      const lvl = Math.min(1, Math.max(0, Math.sin(t * 4 + ch * 1.5) * 0.4 + 0.5));
-      const barH = (H * 0.8) * lvl;
-
-      const grad = ctx.createLinearGradient(0, H * 0.9, 0, H * 0.1);
-      grad.addColorStop(0, '#19c54b');
-      grad.addColorStop(0.7, '#e6e23a');
-      grad.addColorStop(1, '#ff3b3b');
-
-      ctx.fillStyle = grad;
-      ctx.fillRect(x, H * 0.9 - barH, barW, barH);
-    }
-  } else {
-    // Standard waveform trace
-    ctx.strokeStyle = '#6FC8F0';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    for (let x = 0; x < W; x += 4) {
-      const norm = x / W;
-      const y = (H / 2) + Math.sin(norm * 12 + t) * (H * 0.3) * Math.cos(t * 0.5);
-      if (x === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-  }
-
-  ctx.restore();
-  requestAnimationFrame(render);
+  requestAnimationFrame(loop);
 }
 
-requestAnimationFrame(render);
+// Start tone on first click
+window.addEventListener('pointerdown', () => {
+  if (!audioCtx) setTone();
+}, { once: true });
 
-btnPlay.addEventListener('click', () => {
-  running = !running;
-  btnPlay.classList.toggle('active', running);
-  statusEl.textContent = running ? 'STREAMING' : 'PAUSED';
-  if (running) requestAnimationFrame(render);
-});
+requestAnimationFrame(loop);
